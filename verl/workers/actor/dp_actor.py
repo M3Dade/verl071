@@ -157,6 +157,20 @@ class DataParallelPPOActor(BasePPOActor):
         with torch.autocast(device_type=self.device_name, dtype=self.param_dtype):
             input_ids = micro_batch["input_ids"]
             batch_size, seqlen = input_ids.shape
+
+            # Qwen-VL: the model counts ALL occurrences of image_token_id in input_ids to
+            # verify they match image_features.  If the model accidentally generated an
+            # image token in its response the count will be off by 1 and raise ValueError.
+            # Fix: replace any image tokens in the response portion with pad_token_id.
+            if multi_modal_inputs:
+                img_tok = getattr(getattr(self.actor_module, "config", None), "image_token_id", None)
+                if img_tok is not None:
+                    prompt_len = seqlen - response_length
+                    resp_has_img = (input_ids[:, prompt_len:] == img_tok).any()
+                    if resp_has_img:
+                        _pad = micro_batch.get("pad_token_id", 0)
+                        input_ids = input_ids.clone()
+                        input_ids[:, prompt_len:][input_ids[:, prompt_len:] == img_tok] = _pad
             attention_mask = micro_batch["attention_mask"]
             position_ids = micro_batch["position_ids"]
             entropy = None

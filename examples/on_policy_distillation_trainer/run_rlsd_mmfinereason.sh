@@ -39,6 +39,8 @@ rm -rf /tmp/torchinductor_root
 rm -rf ~/.triton/cache
 rm -rf ~/.cache/torch/kernels
 
+source /lpai/volumes/base-4o-lx-my/zhenglihao/env/conda/bin/activate
+conda activate verl071
 ############################ Quick Config ############################
 
 ROLLOUT_NAME="vllm"
@@ -51,7 +53,7 @@ MODEL_NAME="Qwen3-VL-8B-Instruct"
 TEACHER_MODEL_PATH="$MODEL_PATH"
 
 # Paper §5.1 hyperparameters
-MAX_PROMPT=10240
+MAX_PROMPT=8192
 MAX_RESPONSE_LENGTH=4096
 MAX_NUM_TOKENS=$(( MAX_PROMPT + MAX_RESPONSE_LENGTH + 1 ))
 # RLSD teacher needs extra headroom for the answer suffix ("\\n\\nThe answer is: <answer>").
@@ -92,7 +94,7 @@ TEACHER_ENFORCE_EAGER=True
 
 SAVE_CHECKPOINT_DIR=/lpai/volumes/base-4o-lx-my/zhenglihao/code/labs/verl-0.7.1/verl_checkpoints
 
-PROJECT_NAME='rlsd_paper_reproduction'
+PROJECT_NAME='rlsd_paper_reproduction_h200'
 EXP_NAME="rlsd/model-${MODEL_NAME}/mmfinereason"
 
 mkdir -p "${SAVE_CHECKPOINT_DIR}"
@@ -114,7 +116,7 @@ DATA=(
     data.max_prompt_length=${MAX_PROMPT}
     data.max_response_length=${MAX_RESPONSE_LENGTH}
     data.train_batch_size=${TRAIN_PROMPT_BSZ}
-    data.filter_overlong_prompts=True
+    data.filter_overlong_prompts=False
     data.truncation='error'
     data.shuffle=True
     data.image_key=images
@@ -126,7 +128,8 @@ MODEL=(
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.use_fused_kernels=${USE_FUSED_KERNELS}
     actor_rollout_ref.actor.use_torch_compile=True
-    actor_rollout_ref.rollout.enforce_eager=${ENFORCE_EAGER}
+    # actor_rollout_ref.rollout.enforce_eager=${ENFORCE_EAGER}
+    actor_rollout_ref.rollout.enforce_eager=True
 )
 
 # RLSD uses the teacher model to compute teacher_log_probs (delta_t source),
@@ -201,14 +204,24 @@ TRAINER=(
     trainer.experiment_name=${EXP_NAME}
     trainer.n_gpus_per_node=${STUDENT_WORLD_SIZE}
     trainer.nnodes=1
-    trainer.save_freq=50
+    trainer.save_freq=40
     trainer.test_freq=5
     trainer.total_training_steps=${TOTAL_STEPS}
     trainer.val_before_train=True
     trainer.use_legacy_worker_impl=disable
     trainer.resume_mode=disable
-    trainer.log_val_generations=5
+    trainer.log_val_generations=10
     trainer.default_local_dir="${SAVE_CHECKPOINT_DIR}/${PROJECT_NAME}/${EXP_NAME}"
+    # 记录训练过程中的 samples
+    trainer.save_train_rollouts=True
+    trainer.save_val_rollouts=True
+    +trainer.val_generations_to_log_to_file=True 
+    +trainer.train_generations_to_log_to_file=True
+    trainer.rollout_save_dir="${SAVE_CHECKPOINT_DIR}/${PROJECT_NAME}/${EXP_NAME}"
+    trainer.rollout_data_dir="${SAVE_CHECKPOINT_DIR}/${PROJECT_NAME}/${EXP_NAME}/train_rollouts"
+    # Directory for logging validation data; no dump if null
+    trainer.validation_data_dir="${SAVE_CHECKPOINT_DIR}/${PROJECT_NAME}/${EXP_NAME}/val_rollouts"
+
 )
 
 ############################ Launch ############################
@@ -218,6 +231,8 @@ TRAINER=(
 rm -rf /tmp/torchinductor_root
 
 cd /lpai/volumes/base-4o-lx-my/zhenglihao/code/labs/verl-0.7.1
+# 在 python3 启动命令的前面，强行创建好存放日志的完整目录结构
+mkdir -p $(dirname ${SAVE_CHECKPOINT_DIR}/${PROJECT_NAME}/${EXP_NAME}.log)
 
 python3 -m verl.trainer.main_ppo \
     --config-path=config \
@@ -229,4 +244,4 @@ python3 -m verl.trainer.main_ppo \
     "${ROLLOUT[@]}" \
     "${STUDENT[@]}" \
     "${TRAINER[@]}" \
-    "$@"
+    "$@" 2>&1 | tee ${SAVE_CHECKPOINT_DIR}/${PROJECT_NAME}/${EXP_NAME}.log

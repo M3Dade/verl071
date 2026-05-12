@@ -673,3 +673,26 @@ class AlgoConfig(BaseConfig):
     rlsd_lambda_init: float = 0.5
     rlsd_lambda_decay_steps: int = 50
     rlsd_eps_w: float = 0.2
+
+    # VD-RLSD (Visual-Degraded RLSD) settings.
+    # Only used when adv_estimator="vd_rlsd".
+    # Shares lambda/eps_w params with RLSD above.
+    #
+    # delta_mode controls the sign of delta_t passed to the advantage function:
+    #   "train"  delta_t = log P_T^deg - log P_S  (negated raw gap; preserves RLSD sign(A) structure)
+    #   "raw"    delta_t = log P_S - log P_T^deg  (raw visual gap; positive = visual token)
+    vd_rlsd_delta_mode: str = "train"
+    #
+    # wt_mode controls the modulation weight formula (applied to delta_t above):
+    #   "rlsd_style"    w_t = exp(sign(A)·delta_t)     main: preserves RLSD 2×2 credit structure
+    #   "symmetric"     w_t = exp(delta_t)              symmetric amplification (ablation)
+    #   "positive_only" w_t = exp(delta_t) if A>0 else 1  conservative (ablation)
+    vd_rlsd_wt_mode: str = "rlsd_style"
+    # degradation_mode: how to degrade the teacher's visual input.
+    #   "noimg" / "black"  — replace pixel_values with zeros (no visual info)
+    #   "white"            — replace pixel_values with ones
+    # Only used with adv_estimator="vd_rlsd" and the local-forward path
+    # (distillation.enabled=False). With distillation.enabled=True (old vLLM
+    # teacher path), the degradation is controlled by
+    # distillation.distillation_loss.vd_rlsd_degradation_mode instead.
+    vd_rlsd_degradation_mode: str = "noimg"

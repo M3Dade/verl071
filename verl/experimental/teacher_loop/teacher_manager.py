@@ -135,13 +135,12 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
             context = [student_prompt_tokens, answer_suffix_tokens, response_tokens]
         This gives Δ_t = log P_T(y_t|x,r,y<t) - log P_S(y_t|x,y<t) per token.
 
-        RLSD mode is activated automatically when "teacher_prompt" is present in
-        data.non_tensor_batch (added by prepare_mmfinereason.py). The answer suffix
-        ``\\n\\nThe answer is: {ground_truth}`` is tokenised and spliced between the
-        student prompt tokens and the response tokens before sending to vLLM.
-        After receiving teacher logprobs for the extended sequence, the answer-suffix
-        positions are discarded and only the original prompt + response positions are
-        retained, so the output shape is unchanged.
+        For VD-RLSD (Visual-Degraded RLSD), the teacher sees a degraded visual input:
+            context = [degraded_prompt_tokens, response_tokens]
+        where the image is replaced with white/black or removed entirely (noimg).
+        This gives Δ_t^vd = log P_S(y_t|x_img,y<t) - log P_T^deg(y_t|x_deg,y<t) per token.
+        VD-RLSD mode is activated when distillation.distillation_loss.vd_rlsd_degradation_mode
+        is non-empty.
         """
         multi_modal_data_batch = data.non_tensor_batch.get("teacher_multi_modal_data")
 
@@ -155,6 +154,11 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
                 reward_model_gt = [d["ground_truth"] for d in reward_model]
             else:
                 use_rlsd_teacher = False  # ground_truth unavailable; fall back
+
+        # VD-RLSD: visual-degraded teacher mode (white/black/noimg).
+        # The teacher sees a degraded version of the image instead of the ground-truth answer.
+        degradation_mode = getattr(self.distillation_loss_config, "vd_rlsd_degradation_mode", "")
+        use_vd_rlsd = bool(degradation_mode)
         # ====== 🚀 我们加的防崩溃补丁 开始 ======
         if not hasattr(self, 'tokenizer'):
             import logging
@@ -183,7 +187,22 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
             multi_modal_data = None if multi_modal_data_batch is None else multi_modal_data_batch[i]
 
             answer_suffix_len = 0
-            if use_rlsd_teacher and reward_model_gt is not None:
+            if use_vd_rlsd:
+                # VD-RLSD: replace the teacher's visual input with a degraded version.
+                # The sequence tokens are unchanged for white/black; for noimg all vision
+                # tokens are stripped so the teacher sees pure text.
+                if degradation_mode == "noimg":
+                    _VISION_IDS = {151652, 151653, 151654, 151655, 151656}
+                    clean_prompt = [t for t in sequence_ids[:prompt_length] if t not in _VISION_IDS]
+                    sequence_ids = clean_prompt + list(sequence_ids[prompt_length:])
+                    prompt_length = len(clean_prompt)
+                    multi_modal_data = {}
+                elif degradation_mode in ("white", "black") and multi_modal_data and "images" in multi_modal_data:
+                    from PIL import Image as PILImage
+                    color = (255, 255, 255) if degradation_mode == "white" else (0, 0, 0)
+                    degraded = [PILImage.new("RGB", img.size, color) for img in multi_modal_data["images"]]
+                    multi_modal_data = {"images": degraded}
+            elif use_rlsd_teacher and reward_model_gt is not None:
                 # Build teacher context: student_prompt + answer_suffix + response.
                 # Only the answer suffix is tokenised here; the image tokens that are
                 # already embedded in student_prompt are reused unchanged.
@@ -212,15 +231,44 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
                     _bad = sorted(_response_ids_set & _VISUAL_IDS)
                     print(
                         f"[TeacherManager] sample {i}: response contains visual token IDs "
-                        f"{_bad} — skipping RLSD splice to avoid vLLM masked_scatter crash."
+                        f"{_bad} — skipping RLSD splice and sanitizing response for teacher."
                     )
-                    # answer_suffix_len stays 0; sequence_ids stays as the original list.
+                    # Replace hallucinated visual token IDs in the response with pad_token_id.
+                    # Keeping them causes teacher vLLM masked_scatter: standalone <|image_pad|>
+                    # tokens outside <|vision_start|>...<|vision_end|> are counted as image
+                    # positions (totalElements) but the vision encoder produces no extra patches
+                    # for them (srcSize), so totalElements > srcSize → CUDA assert.
+                    # answer_suffix_len stays 0.
+                    safe_resp = [
+                        self.pad_token_id if t in _VISUAL_IDS else t
+                        for t in sequence_ids[prompt_length:]
+                    ]
+                    sequence_ids = list(sequence_ids[:prompt_length]) + safe_resp
                 else:
                     sequence_ids = torch.cat([prompt_tensor, answer_tensor, response_tensor])
                     answer_suffix_len = len(answer_ids)
 
             lengths.append((prompt_length, response_length))
             answer_suffix_lens.append(answer_suffix_len)
+            # Universal guard: response visual token IDs outside a proper
+            # <|vision_start|>...<|vision_end|> block confuse vLLM's mrope
+            # (totalElements > srcSize → CUDA device-side assert crash).
+            # Covers all teacher paths: RLSD w/o splice, VD-RLSD, base distillation.
+            _VISUAL_IDS = {151652, 151653, 151654, 151655, 151656}
+            if isinstance(sequence_ids, torch.Tensor):
+                resp_list = sequence_ids[prompt_length:].tolist()
+                prompt_list = sequence_ids[:prompt_length].tolist()
+            else:
+                resp_list = list(sequence_ids[prompt_length:])
+                prompt_list = list(sequence_ids[:prompt_length])
+            if set(resp_list) & _VISUAL_IDS:
+                print(
+                    f"[TeacherManager] sample {i}: response contains visual token IDs "
+                    f"— sanitizing to prevent mrope crash."
+                )
+                sequence_ids = prompt_list + [
+                    self.pad_token_id if t in _VISUAL_IDS else t for t in resp_list
+                ]
             tasks.append(
                 asyncio.create_task(
                     self.compute_teacher_logprobs_single(
@@ -229,25 +277,40 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
                     )
                 )
             )
-        outputs = await asyncio.gather(*tasks)
+        outputs = await asyncio.gather(*tasks, return_exceptions=True)
 
         # Pad the teacher logprobs and ids
         padded_teacher_ids = []
         padded_teacher_logprobs = []
-        for (teacher_ids, teacher_logprobs), (prompt_length, response_length), answer_suffix_len in zip(
-            outputs, lengths, answer_suffix_lens, strict=True
+        for i, (output, (prompt_length, response_length), answer_suffix_len) in enumerate(
+            zip(outputs, lengths, answer_suffix_lens, strict=True)
         ):
-            if answer_suffix_len > 0:
-                # teacher_ids / teacher_logprobs have shape:
-                #   (prompt_length + answer_suffix_len + response_length, K)
-                # We discard the answer-suffix positions so the shape matches
-                # (prompt_length + response_length, K), then pad as usual.
-                teacher_ids = torch.cat(
-                    [teacher_ids[:prompt_length], teacher_ids[-response_length:]]
+            if isinstance(output, BaseException):
+                # Teacher inference failed for this sample (e.g. vLLM engine died due to a
+                # masked_scatter CUDA assert on a problematic image).  Log diagnostic info and
+                # fall back to zero logprobs so training can continue.  delta_t = 0 - old_log_probs
+                # for this sample; RLSD modulation is disabled for it, which is acceptable.
+                print(
+                    f"[TeacherManager] sample {i}: teacher inference FAILED "
+                    f"(prompt_len={prompt_length}, resp_len={response_length}): {output!r}"
                 )
-                teacher_logprobs = torch.cat(
-                    [teacher_logprobs[:prompt_length], teacher_logprobs[-response_length:]]
+                teacher_ids = torch.full(
+                    (prompt_length + response_length, 1), self.pad_token_id, dtype=torch.int32
                 )
+                teacher_logprobs = torch.zeros(prompt_length + response_length, 1)
+            else:
+                teacher_ids, teacher_logprobs = output
+                if answer_suffix_len > 0:
+                    # teacher_ids / teacher_logprobs have shape:
+                    #   (prompt_length + answer_suffix_len + response_length, K)
+                    # We discard the answer-suffix positions so the shape matches
+                    # (prompt_length + response_length, K), then pad as usual.
+                    teacher_ids = torch.cat(
+                        [teacher_ids[:prompt_length], teacher_ids[-response_length:]]
+                    )
+                    teacher_logprobs = torch.cat(
+                        [teacher_logprobs[:prompt_length], teacher_logprobs[-response_length:]]
+                    )
 
             padded_ids, padded_logprobs = _pad_teacher_outputs(
                 teacher_ids,

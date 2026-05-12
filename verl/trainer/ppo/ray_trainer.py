@@ -72,6 +72,9 @@ from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.config import DistillationConfig, EngineConfig
 from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
+import os
+import pandas as pd
+import torch
 
 def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, kl_penalty="kl"):
     """Apply KL penalty to the token-level rewards.
@@ -142,6 +145,7 @@ def compute_advantage(
     norm_adv_by_std_in_grpo: bool = True,
     global_step: int = 0,
     config: Optional[AlgoConfig] = None,
+    metrics_out: Optional[dict] = None,
 ) -> DataProto:
     """Compute advantage estimates for policy optimization.
 
@@ -247,6 +251,31 @@ def compute_advantage(
             lambda_coef = lambda_init * max(0.0, 1.0 - global_step / max(1, lambda_decay_steps))
             adv_kwargs["lambda_coef"] = lambda_coef
             adv_kwargs["eps_w"] = eps_w
+
+        # VD-RLSD: same formula as RLSD but delta_t sign is reversed.
+        # delta_t for VD-RLSD, sign controlled by vd_rlsd_delta_mode:
+        #   "train": Δ_t^train = log P_T^deg - log P_S  (negated raw gap, preserves RLSD sign(A) structure)
+        #   "raw":   Δ_t^raw   = log P_S - log P_T^deg  (raw visual gap; positive = visual token)
+        if adv_estimator in (AdvantageEstimator.VD_RLSD, "vd_rlsd"):
+            if "teacher_logprobs" in data.batch and "old_log_probs" in data.batch:
+                response_width = data.batch["old_log_probs"].shape[1]
+                teacher_lp = data.batch["teacher_logprobs"][:, -response_width:]
+                if teacher_lp.dim() == 3:
+                    teacher_lp = teacher_lp[:, :, 0]
+                delta_mode = config.get("vd_rlsd_delta_mode", "train") if config is not None else "train"
+                if delta_mode == "raw":
+                    adv_kwargs["delta_t"] = data.batch["old_log_probs"] - teacher_lp
+                else:  # "train" (default)
+                    adv_kwargs["delta_t"] = teacher_lp - data.batch["old_log_probs"]
+            lambda_init = config.get("rlsd_lambda_init", 0.5) if config is not None else 0.5
+            lambda_decay_steps = config.get("rlsd_lambda_decay_steps", 50) if config is not None else 50
+            eps_w = config.get("rlsd_eps_w", 0.2) if config is not None else 0.2
+            lambda_coef = lambda_init * max(0.0, 1.0 - global_step / max(1, lambda_decay_steps))
+            adv_kwargs["lambda_coef"] = lambda_coef
+            adv_kwargs["eps_w"] = eps_w
+            adv_kwargs["wt_mode"] = config.get("vd_rlsd_wt_mode", "rlsd_style") if config is not None else "rlsd_style"
+            if metrics_out is not None:
+                adv_kwargs["metrics_out"] = metrics_out
 
         # calculate advantage estimator
         advantages, returns = adv_estimator_fn(**adv_kwargs)
@@ -533,8 +562,26 @@ class RayPPOTrainer:
         batch_reward = self.reward_loop_manager.compute_rm_score(batch)
         return batch_reward
 
+    def _rlsd_lambda_is_zero(self) -> bool:
+        """Return True when RLSD lambda has decayed to 0 and teacher is no longer needed."""
+        if self.distillation_config is None:
+            return False
+        decay_steps = getattr(self.distillation_config, "rlsd_lambda_decay_steps", 50)
+        return self.global_steps >= decay_steps
+
+    def _maybe_shutdown_teacher(self):
+        """Shutdown teacher model if RLSD lambda has reached 0 and teacher is still alive."""
+        if self.teacher_model_manager is not None and self._rlsd_lambda_is_zero():
+            self.teacher_model_manager.shutdown()
+            self.teacher_model_manager = None
+
     def _should_compute_teacher_colocate(self, batch: DataProto) -> bool:
-        return self.use_teacher_policy and not self.distillation_config.teacher_model.enable_resource_pool
+        return (
+            self.use_teacher_policy
+            and self.teacher_model_manager is not None
+            and not self.distillation_config.teacher_model.enable_resource_pool
+            and not self._rlsd_lambda_is_zero()
+        )
 
     def _compute_teacher_colocate(self, batch: DataProto) -> DataProto:
         """Compute teacher logprobs after rollout when teacher and student are colocated."""
@@ -640,7 +687,12 @@ class RayPPOTrainer:
                 sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
 
             data_source_lst.append(test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0]))
-
+            # ====================================================================
+            # [新增代码] 步骤 C：在验证循环中接入保存逻辑
+            # ====================================================================
+            if self.config.trainer.get("save_val_rollouts", False):
+                self._save_rollouts(test_batch, self.global_steps, phase="val")
+            # ====================================================================
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
 
         # dump generations
@@ -1206,6 +1258,232 @@ class RayPPOTrainer:
 
         return ref_log_prob
 
+    def _compute_vd_degraded_log_prob(self, batch: DataProto) -> DataProto:
+        """Run a second actor forward with visually degraded pixel_values for VD-RLSD.
+
+        Uses the CURRENT actor weights (same as the student) with pixel_values
+        replaced:  noimg/black → zeros,  white → ones.
+        This eliminates the frozen-teacher bias of the original vLLM-teacher path.
+
+        Returns DataProto with 'teacher_logprobs' key, shape (batch, response_length).
+        Only called when adv_estimator="vd_rlsd" and distillation.enabled=False.
+        """
+        degradation_mode = self.config.algorithm.get("vd_rlsd_degradation_mode", "noimg")
+
+        # Build a copy of non_tensor_batch with degraded pixel_values.
+        original_mm = batch.non_tensor_batch.get("multi_modal_inputs", np.array([], dtype=object))
+        degraded_mm = []
+        for item in original_mm:
+            item_copy = dict(item)
+            pv = item_copy.get("pixel_values", None)
+            if pv is not None:
+                if degradation_mode in ("noimg", "black"):
+                    item_copy["pixel_values"] = torch.zeros_like(pv)
+                elif degradation_mode == "white":
+                    item_copy["pixel_values"] = torch.ones_like(pv)
+            degraded_mm.append(item_copy)
+
+        degraded_non_tensor = {**batch.non_tensor_batch}
+        if degraded_mm:
+            degraded_non_tensor["multi_modal_inputs"] = np.array(degraded_mm, dtype=object)
+
+        degraded_batch = DataProto(
+            batch=batch.batch,
+            non_tensor_batch=degraded_non_tensor,
+            meta_info=batch.meta_info,
+        )
+
+        if self.use_legacy_worker_impl == "disable":
+            batch_td = degraded_batch.to_tensordict()
+            batch_td = left_right_2_no_padding(batch_td)
+            tu.assign_non_tensor(batch_td, calculate_entropy=False, compute_loss=False)
+            output = self.actor_rollout_wg.compute_log_prob(batch_td)
+            log_probs = tu.get(output, "log_probs")
+            log_probs = no_padding_2_padding(log_probs, batch_td)
+            result = DataProto.from_tensordict(
+                tu.get_tensordict({"teacher_logprobs": log_probs.float()})
+            )
+        else:
+            deg_out = self.actor_rollout_wg.compute_log_prob(degraded_batch)
+            lp_key = "log_probs" if "log_probs" in deg_out.batch else "old_log_probs"
+            result = DataProto(
+                batch={"teacher_logprobs": deg_out.batch[lp_key].float()},
+                non_tensor_batch={},
+                meta_info={},
+            )
+        return result
+
+    def _compute_rlsd_teacher_log_prob(self, batch: DataProto) -> DataProto:
+        """Run actor forward on RLSD teacher sequence: [prompt | answer_suffix | response].
+
+        Uses current actor weights (same as student) - eliminates frozen-brain bias.
+        Splices the ground-truth answer suffix between prompt and response per sample.
+
+        Returns DataProto with 'teacher_logprobs' key aligned with response positions.
+        Only called when adv_estimator='rlsd' and distillation.enabled=False.
+        """
+        # Lazy-init text tokenizer from actor model path.
+        if not hasattr(self, "_rlsd_text_tokenizer"):
+            from transformers import AutoTokenizer
+
+            tok = AutoTokenizer.from_pretrained(
+                self.config.actor_rollout_ref.model.path,
+                trust_remote_code=True,
+            )
+            self._rlsd_text_tokenizer = getattr(tok, "tokenizer", tok)
+        text_tok = self._rlsd_text_tokenizer
+
+        reward_model_arr = batch.non_tensor_batch.get("reward_model")
+        if reward_model_arr is None:
+            raise ValueError("RLSD local forward requires non_tensor_batch['reward_model']")
+
+        _VISUAL_IDS = {151652, 151653, 151654, 151655, 151656}
+        pad_id = getattr(text_tok, "pad_token_id", None) or getattr(text_tok, "eos_token_id", 0) or 0
+
+        src_ids = batch.batch["input_ids"]           # (B, full_len)
+        attn_mask = batch.batch["attention_mask"]    # (B, full_len)
+        pos_ids = batch.batch.get("position_ids")    # (B, 3, full_len) or (B, full_len) or None
+        prompts_f = batch.batch["prompts"]           # (B, prompt_width)
+        responses_f = batch.batch["responses"]       # (B, resp_width)
+        resp_mask_f = batch.batch["response_mask"]   # (B, full_len)
+
+        pw = prompts_f.shape[1]
+        rw = responses_f.shape[1]
+        B, device = src_ids.shape[0], src_ids.device
+
+        # Per-sample: build teacher prompt = valid_prompt + answer_suffix.
+        teacher_prompts_list = []       # list of 1D tensors
+        teacher_prompt_pos_list = []    # list of (3, len) or (len,) or None
+        valid_resp_lens = []
+
+        for i in range(B):
+            am_i = attn_mask[i]
+            vpl = int(am_i[:pw].sum())   # valid prompt length
+            vrl = int(am_i[pw:].sum())   # valid response length
+            pp = pw - vpl                # left-padding amount in prompt
+
+            v_prompt = src_ids[i, pp:pw]             # (vpl,)
+            v_resp = src_ids[i, pw: pw + vrl]        # (vrl,)
+
+            # Guard: skip answer splice if response contains visual token IDs.
+            if set(v_resp.tolist()) & _VISUAL_IDS:
+                ans_ids = []
+            else:
+                gt = str(reward_model_arr[i]["ground_truth"])
+                ans_ids = text_tok.encode(f"\n\nThe answer is: {gt}", add_special_tokens=False)
+
+            ans_tensor = torch.tensor(ans_ids, dtype=src_ids.dtype, device=device)
+            teacher_prompt = torch.cat([v_prompt, ans_tensor])  # (vpl + ans_len,)
+            teacher_prompts_list.append(teacher_prompt)
+
+            # Build position_ids for the teacher prompt portion.
+            if pos_ids is not None:
+                p = pos_ids[i]  # (3, full_len) or (full_len,)
+                is_3d = p.dim() == 2
+                v_pos = p[:, pp:pw] if is_3d else p[pp:pw]
+                max_p = int((v_pos[0, -1] if is_3d else v_pos[-1]).item())
+                if ans_ids:
+                    tail = torch.arange(
+                        max_p + 1, max_p + 1 + len(ans_ids),
+                        dtype=p.dtype, device=device,
+                    )
+                    tpos = (
+                        torch.cat([v_pos, tail.unsqueeze(0).expand(v_pos.shape[0], -1)], dim=1)
+                        if is_3d
+                        else torch.cat([v_pos, tail])
+                    )
+                else:
+                    tpos = v_pos
+                teacher_prompt_pos_list.append(tpos)
+            else:
+                teacher_prompt_pos_list.append(None)
+
+            valid_resp_lens.append(vrl)
+
+        # Determine max teacher prompt width for batch padding.
+        tpl_list = [t.shape[0] for t in teacher_prompts_list]
+        max_tpw = max(tpl_list)
+        full_tw = max_tpw + rw
+
+        # Allocate padded teacher batch tensors.
+        t_ids = src_ids.new_full((B, full_tw), pad_id)
+        t_am = attn_mask.new_zeros(B, full_tw)
+        t_rm = resp_mask_f.new_zeros(B, full_tw)
+        t_prompts = src_ids.new_full((B, max_tpw), pad_id)
+        t_responses = responses_f.clone()
+
+        is_3d_pos = pos_ids is not None and pos_ids.dim() == 3
+        if pos_ids is not None:
+            t_pos = pos_ids.new_zeros(B, pos_ids.shape[1], full_tw) if is_3d_pos else pos_ids.new_zeros(B, full_tw)
+        else:
+            t_pos = None
+
+        for i in range(B):
+            tpl = tpl_list[i]
+            vrl = valid_resp_lens[i]
+            lp = max_tpw - tpl  # left-pad amount for this sample's teacher prompt
+
+            # Teacher prompt (left-padded to max_tpw).
+            t_prompts[i, lp:] = teacher_prompts_list[i]
+            t_ids[i, lp:max_tpw] = teacher_prompts_list[i]
+            t_am[i, lp:max_tpw] = 1
+
+            # Response (right-padded, same content as original).
+            t_ids[i, max_tpw: max_tpw + vrl] = src_ids[i, pw: pw + vrl]
+            t_am[i, max_tpw: max_tpw + vrl] = 1
+            t_rm[i, max_tpw: max_tpw + vrl] = 1
+
+            # Position IDs.
+            if t_pos is not None:
+                tpos = teacher_prompt_pos_list[i]
+                mp = int((tpos[0, -1] if is_3d_pos else tpos[-1]).item())
+                resp_pos = torch.arange(mp + 1, mp + 1 + vrl, dtype=t_pos.dtype, device=device)
+                if is_3d_pos:
+                    t_pos[i, :, lp:max_tpw] = tpos
+                    t_pos[i, :, max_tpw: max_tpw + vrl] = resp_pos.unsqueeze(0).expand(t_pos.shape[1], -1)
+                else:
+                    t_pos[i, lp:max_tpw] = tpos
+                    t_pos[i, max_tpw: max_tpw + vrl] = resp_pos
+
+        # Assemble DataProto for teacher forward.
+        tb_dict = {
+            "input_ids": t_ids,
+            "attention_mask": t_am,
+            "response_mask": t_rm,
+            "prompts": t_prompts,
+            "responses": t_responses,
+        }
+        if t_pos is not None:
+            tb_dict["position_ids"] = t_pos
+
+        from tensordict import TensorDict as _TensorDict
+
+        teacher_proto = DataProto(
+            batch=_TensorDict(tb_dict, batch_size=[B]),
+            non_tensor_batch=batch.non_tensor_batch,
+            meta_info=batch.meta_info,
+        )
+
+        if self.use_legacy_worker_impl == "disable":
+            batch_td = teacher_proto.to_tensordict()
+            batch_td = left_right_2_no_padding(batch_td)
+            tu.assign_non_tensor(batch_td, calculate_entropy=False, compute_loss=False)
+            output = self.actor_rollout_wg.compute_log_prob(batch_td)
+            log_probs = tu.get(output, "log_probs")
+            log_probs = no_padding_2_padding(log_probs, batch_td)
+            result = DataProto.from_tensordict(
+                tu.get_tensordict({"teacher_logprobs": log_probs.float()})
+            )
+        else:
+            t_out = self.actor_rollout_wg.compute_log_prob(teacher_proto)
+            lp_key = "log_probs" if "log_probs" in t_out.batch else "old_log_probs"
+            result = DataProto(
+                batch={"teacher_logprobs": t_out.batch[lp_key].float()},
+                non_tensor_batch={},
+                meta_info={},
+            )
+        return result
+
     def _compute_old_log_prob(self, batch: DataProto):
         if self.use_legacy_worker_impl == "disable":
             # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free
@@ -1524,6 +1802,32 @@ class RayPPOTrainer:
 
                     assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
 
+                    # VD-RLSD local degraded forward.
+                    # Runs a second actor forward with zeroed/unit pixel_values so that
+                    # teacher and student always share the same weights (no frozen-brain).
+                    # Skipped if teacher_logprobs were already populated by the streaming
+                    # vLLM-teacher path (distillation.enabled=True, backward compat).
+                    if (
+                        self.config.algorithm.adv_estimator in ("vd_rlsd",)
+                        and "teacher_logprobs" not in batch.batch
+                    ):
+                        with marked_timer("vd_degraded_fwd", timing_raw, color="magenta"):
+                            vd_log_prob = self._compute_vd_degraded_log_prob(batch)
+                            batch = batch.union(vd_log_prob)
+
+                    # RLSD local teacher forward.
+                    # Splices the ground-truth answer suffix between prompt and response,
+                    # then runs a second actor forward with current weights (no frozen-brain).
+                    # Skipped if teacher_logprobs were already populated by the streaming
+                    # vLLM-teacher path (distillation.enabled=True, backward compat).
+                    if (
+                        self.config.algorithm.adv_estimator in ("rlsd",)
+                        and "teacher_logprobs" not in batch.batch
+                    ):
+                        with marked_timer("rlsd_teacher_fwd", timing_raw, color="magenta"):
+                            rlsd_log_prob = self._compute_rlsd_teacher_log_prob(batch)
+                            batch = batch.union(rlsd_log_prob)
+
                     if self.use_reference_policy:
                         # compute reference log_prob
                         with marked_timer(str(Role.RefPolicy), timing_raw, color="olive"):
@@ -1573,6 +1877,7 @@ class RayPPOTrainer:
                             "norm_adv_by_std_in_grpo", True
                         )  # GRPO adv normalization factor
 
+                        vd_rlsd_metrics: dict = {}
                         batch = compute_advantage(
                             batch,
                             adv_estimator=self.config.algorithm.adv_estimator,
@@ -1582,7 +1887,10 @@ class RayPPOTrainer:
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                             global_step=self.global_steps,
                             config=self.config.algorithm,
+                            metrics_out=vd_rlsd_metrics,
                         )
+                        if vd_rlsd_metrics:
+                            metrics.update({f"vd_rlsd/{k}": v for k, v in vd_rlsd_metrics.items()})
 
                     # update critic
                     if self.use_critic:
@@ -1626,6 +1934,48 @@ class RayPPOTrainer:
                         with marked_timer("update_weights", timing_raw, color="red"):
                             self.checkpoint_manager.update_weights(self.global_steps)
 
+                        # RLSD / VD-RLSD: sync teacher weights every rlsd_teacher_sync_interval steps
+                        if (
+                            self.config.algorithm.adv_estimator in ("rlsd", "vd_rlsd")
+                            and self.teacher_model_manager is not None
+                            and self.distillation_config is not None
+                            and not self._rlsd_lambda_is_zero()
+                        ):
+                            sync_interval = getattr(self.distillation_config, "rlsd_teacher_sync_interval", 10)
+                            if self.global_steps % sync_interval == 0:
+                                with marked_timer("rlsd_teacher_sync", timing_raw, color="cyan"):
+                                    _sync_path = os.path.join(
+                                        self.config.trainer.default_local_dir,
+                                        "rlsd_teacher_sync_tmp",
+                                    )
+                                    self.actor_rollout_wg.save_checkpoint(
+                                        _sync_path, None, self.global_steps
+                                    )
+                                    # Merge FSDP shards → HuggingFace safetensors (same as scripts/merge_fsdp_checkpoints.sh)
+                                    _hf_path = os.path.join(_sync_path, "huggingface")
+                                    from verl.model_merger.base_model_merger import ModelMergerConfig
+                                    from verl.model_merger.fsdp_model_merger import FSDPModelMerger
+                                    _merger_cfg = ModelMergerConfig(
+                                        operation="merge",
+                                        backend="fsdp",
+                                        local_dir=_sync_path,
+                                        target_dir=_hf_path,
+                                        hf_model_config_path=_hf_path,
+                                    )
+                                    os.makedirs(_hf_path, exist_ok=True)
+                                    _merger = FSDPModelMerger(_merger_cfg)
+                                    _merger.merge_and_save()
+                                    _merger.cleanup()
+                                    ema_decay = getattr(self.distillation_config, "rlsd_teacher_ema_decay", 0.0)
+                                    if ema_decay > 0.0:
+                                        self.teacher_model_manager.ema_weights_from_checkpoint(_hf_path, decay=ema_decay)
+                                    else:
+                                        self.teacher_model_manager.sync_weights_from_checkpoint(_hf_path)
+
+                        # RLSD: shutdown teacher once lambda decays to 0 (frees GPU memory)
+                        if self.config.algorithm.adv_estimator in ("rlsd", "vd_rlsd"):
+                            self._maybe_shutdown_teacher()
+
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 
@@ -1633,6 +1983,13 @@ class RayPPOTrainer:
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
                     if rollout_data_dir:
                         self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
+                    # ====================================================================
+                    # [新增代码] 步骤 B：保存训练阶段的 Rollouts
+                    # 注意：在您当前的上下文中，包含全部数据的变量名叫 `batch` 而不是 `rollout_data`
+                    # ====================================================================
+                    if self.config.trainer.get("save_train_rollouts", False):
+                        self._save_rollouts(batch, self.global_steps, phase="train")
+                    # ====================================================================
 
                 # validate
                 if self.config.trainer.test_freq > 0 and (
@@ -1719,3 +2076,35 @@ class RayPPOTrainer:
                 if hasattr(self.train_dataset, "on_batch_end"):
                     # The dataset may be changed after each training batch
                     self.train_dataset.on_batch_end(batch=batch)
+
+    def _save_rollouts(self, data, step: int, phase: str):
+        """
+        保存 rollout 数据的辅助方法。
+        :param data: 包含模型输入和输出的数据结构 (DataProto)
+        :param step: 当前的 global step
+        :param phase: 'train' 或 'val'
+        """
+        base_dir = self.config.trainer.get("rollout_save_dir", "rollouts")
+        save_dir = os.path.join(base_dir, phase)
+        os.makedirs(save_dir, exist_ok=True)
+        
+        save_path = os.path.join(save_dir, f"rollout_step_{step}.parquet")
+        
+        try:
+            # verl 中通常使用 DataProto 对象，其内部数据储存在 data.batch 中
+            batch = data.batch if hasattr(data, "batch") else data
+            
+            save_dict = {}
+            for key, val in batch.items():
+                # 处理 Tensor 数据
+                if isinstance(val, torch.Tensor):
+                    # 为了兼容变长序列或多维张量，转成 python list
+                    save_dict[key] = val.detach().cpu().numpy().tolist()
+                else:
+                    save_dict[key] = val
+                    
+            df = pd.DataFrame(save_dict)
+            df.to_parquet(save_path)
+            print(f"[{phase.upper()}] Successfully saved rollouts to: {save_path}")
+        except Exception as e:
+            print(f"[{phase.upper()}] Failed to save rollouts: {e}")

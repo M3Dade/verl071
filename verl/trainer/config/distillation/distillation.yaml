@@ -57,6 +57,19 @@ distillation_loss:
   # Upper bound for PPO clipping ratio.
   clip_ratio_high: 0.2
 
+  # VD-RLSD (Visual-Degraded RLSD) degradation mode.
+  # Only used when algorithm.adv_estimator="vd_rlsd".
+  # Options: "" (disabled), "white", "black", "noimg".
+  vd_rlsd_degradation_mode: ""
+
+  # RLSD / VD-RLSD: teacher weights are synced from actor every N steps (like DQN target network).
+  # Only effective when distillation.enabled=True.
+  rlsd_teacher_sync_interval: 10
+
+  # EMA decay for teacher weight update. 0.0 = hard copy (original paper behaviour); >0 = EMA.
+  # e.g. 0.9 means: teacher = 0.9 * teacher + 0.1 * actor
+  rlsd_teacher_ema_decay: 0.0
+
 
 # teacher model config
 teacher_model:

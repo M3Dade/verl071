@@ -109,6 +109,7 @@ class AdvantageEstimator(str, Enum):
     TIR_OPTIMAL_TOKEN_BASELINE = "tir_optimal_token_baseline"
     GDPO = "gdpo"
     RLSD = "rlsd"
+    VD_RLSD = "vd_rlsd"
 
 
 ADV_ESTIMATOR_REGISTRY: dict[str, Any] = {}
@@ -424,6 +425,112 @@ def compute_rlsd_advantage(
             # Step 3: modulated advantage
             # Â_t = A · ((1-λ) + λ · w_t), masked
             modulator = (1.0 - lambda_coef) + lambda_coef * w_t  # (bs, response_length)
+            advantages = scores.unsqueeze(-1) * modulator * response_mask
+
+    return advantages, advantages
+
+
+@register_adv_est(AdvantageEstimator.VD_RLSD)
+def compute_vd_rlsd_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    delta_t: Optional[torch.Tensor] = None,
+    lambda_coef: float = 0.5,
+    eps_w: float = 0.2,
+    wt_mode: str = "rlsd_style",
+    epsilon: float = 1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
+    config: Optional[AlgoConfig] = None,
+    metrics_out: Optional[dict] = None,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute VD-RLSD (Visual-Degraded RLSD) token-level advantage.
+
+    Same GRPO-based outer structure as RLSD.  The sign convention of delta_t
+    is controlled by algorithm.vd_rlsd_delta_mode in the caller (ray_trainer):
+      "train"  delta_t = log P_T^deg - log P_S  (negated raw gap; preserves RLSD sign(A) structure)
+      "raw"    delta_t = log P_S - log P_T^deg  (raw visual gap; positive = visual-dependent token)
+
+    Three variants of the modulation weight w_t, controlled by wt_mode:
+
+      "rlsd_style"    w_t = exp(sign(A)·delta_t)      main: preserves RLSD 2×2 credit structure
+      "symmetric"     w_t = exp(delta_t)              symmetric amplification (ablation)
+      "positive_only" w_t = exp(delta_t) if A>0 else 1  conservative (ablation)
+
+    Args:
+        token_level_rewards: shape (bs, response_length)
+        response_mask:       shape (bs, response_length)
+        index:               group ids for GRPO normalization, shape (bs,)
+        delta_t:             training delta, shape (bs, response_length). None → pure GRPO.
+        lambda_coef:         current λ (pre-decayed by caller).
+        eps_w:               ε_w clipping range.
+        wt_mode:             one of "rlsd_style", "symmetric", "positive_only".
+        epsilon:             numerical stability for std division.
+        norm_adv_by_std_in_grpo: whether to normalise by group std.
+        config:              AlgoConfig (unused, kept for registry compat).
+
+    Returns:
+        advantages, returns: both shape (bs, response_length)
+    """
+    scores = token_level_rewards.sum(dim=-1)  # (bs,)
+
+    id2score: dict = defaultdict(list)
+    id2mean: dict = {}
+    id2std: dict = {}
+
+    with torch.no_grad():
+        bsz = scores.shape[0]
+        for i in range(bsz):
+            id2score[index[i]].append(scores[i])
+        for idx in id2score:
+            if len(id2score[idx]) == 1:
+                id2mean[idx] = torch.tensor(0.0)
+                id2std[idx] = torch.tensor(1.0)
+            elif len(id2score[idx]) > 1:
+                scores_tensor = torch.stack(id2score[idx])
+                id2mean[idx] = torch.mean(scores_tensor)
+                id2std[idx] = torch.std(scores_tensor)
+            else:
+                raise ValueError(f"no score in prompt index: {idx}")
+        for i in range(bsz):
+            if norm_adv_by_std_in_grpo:
+                scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
+            else:
+                scores[i] = scores[i] - id2mean[index[i]]
+
+        adv_token = scores.unsqueeze(-1) * response_mask  # (bs, response_length)
+
+        if delta_t is None or lambda_coef == 0.0:
+            advantages = adv_token
+        else:
+            if wt_mode == "symmetric":
+                # w_t = exp(delta_t) — symmetric amplification (ablation)
+                w_t_raw = torch.exp(delta_t)
+            elif wt_mode == "positive_only":
+                # w_t = exp(delta_t) when A>0, else 1 — conservative ablation
+                positive_mask = (scores > 0).unsqueeze(-1).float()  # (bs, 1)
+                w_t_raw = torch.exp(delta_t) * positive_mask + (1.0 - positive_mask)
+            elif wt_mode == "rlsd_style":
+                # w_t = exp(sign(A)·delta_t) — main: preserves RLSD 2×2 credit structure
+                sign_A = scores.sign().unsqueeze(-1)
+                w_t_raw = torch.exp(sign_A * delta_t)
+            else:
+                raise ValueError(f"Unknown vd_rlsd wt_mode: {wt_mode!r}. "
+                                 "Choose from 'symmetric', 'positive_only', 'rlsd_style'.")
+
+            # P1 diagnostics (written to metrics_out if provided)
+            if metrics_out is not None:
+                mask_bool = response_mask.bool()
+                if mask_bool.any():
+                    delta_masked = delta_t[mask_bool]
+                    metrics_out["delta_train_mean"] = delta_masked.mean().item()
+                    metrics_out["delta_train_std"] = delta_masked.std().item()
+                    clipped_flag = ((w_t_raw < 1.0 - eps_w) | (w_t_raw > 1.0 + eps_w)).float()
+                    metrics_out["wt_clip_rate"] = clipped_flag[mask_bool].mean().item()
+
+            w_t = w_t_raw.clamp(1.0 - eps_w, 1.0 + eps_w)
+            modulator = (1.0 - lambda_coef) + lambda_coef * w_t
             advantages = scores.unsqueeze(-1) * modulator * response_mask
 
     return advantages, advantages

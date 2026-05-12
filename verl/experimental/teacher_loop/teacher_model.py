@@ -131,6 +131,48 @@ class TeacherModelManager:
         finally:
             self.sleep()
 
+    def sync_weights_from_checkpoint(self, checkpoint_path: str):
+        """Reload teacher vLLM weights from a HuggingFace checkpoint on shared storage.
+
+        Called every rlsd_teacher_sync_interval steps to keep teacher in sync with actor.
+        Works across nodes as long as checkpoint_path is on shared (NFS) storage.
+        """
+        self.wake_up()
+        try:
+            self._run_all(
+                [
+                    replica._server_handle.collective_rpc.remote(
+                        "load_weights_from_hf",
+                        args=[],
+                        kwargs={"hf_path": checkpoint_path},
+                    )
+                    for replica in self.rollout_replicas
+                ]
+            )
+        finally:
+            self.sleep()
+
+    def ema_weights_from_checkpoint(self, checkpoint_path: str, decay: float = 0.9):
+        """EMA update teacher vLLM weights from a HuggingFace checkpoint on shared storage.
+
+        teacher = decay * teacher + (1 - decay) * actor
+        Works across nodes as long as checkpoint_path is on shared (NFS) storage.
+        """
+        self.wake_up()
+        try:
+            self._run_all(
+                [
+                    replica._server_handle.collective_rpc.remote(
+                        "ema_update_from_hf",
+                        args=[],
+                        kwargs={"hf_path": checkpoint_path, "decay": decay},
+                    )
+                    for replica in self.rollout_replicas
+                ]
+            )
+        finally:
+            self.sleep()
+
     @auto_await
     async def wake_up(self):
         """Wake up all rollout replica instances."""
@@ -140,6 +182,22 @@ class TeacherModelManager:
     async def sleep(self):
         """Sleep all rollout replica instances."""
         await self._run_all([replica.sleep() for replica in self.rollout_replicas])
+
+    def shutdown(self):
+        """Terminate all teacher vLLM server processes and free GPU memory.
+
+        Called when teacher is no longer needed (e.g. RLSD lambda decayed to 0).
+        After shutdown, this manager must not be used again.
+        """
+        import ray
+
+        for replica in self.rollout_replicas:
+            try:
+                ray.kill(replica._server_handle)
+            except Exception:
+                pass
+        self.rollout_replicas = []
+        logger.info("Teacher model shut down and GPU memory freed.")
 
     @auto_await
     async def _run_all(self, tasks: list[asyncio.Task]):

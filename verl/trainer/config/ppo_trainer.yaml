@@ -116,12 +116,22 @@ algorithm:
   rlsd_lambda_decay_steps: 50
   rlsd_eps_w: 0.2
 
+  # VD-RLSD (Visual-Degraded RLSD) settings.
+  # Only used when adv_estimator="vd_rlsd". Shares lambda/eps_w with RLSD above.
+  # delta_mode: "train" (log P_T^deg - log P_S, preserves RLSD structure) | "raw" (log P_S - log P_T^deg)
+  vd_rlsd_delta_mode: "train"
+  # wt_mode: "rlsd_style" (main) | "symmetric" (ablation) | "positive_only" (ablation)
+  vd_rlsd_wt_mode: "rlsd_style"
+  # degradation_mode for the local-forward path (distillation.enabled=False).
+  # "noimg" / "black": zero out pixel_values. "white": fill with ones.
+  vd_rlsd_degradation_mode: "noimg"
+
 # config for the trainer
 trainer:
 
   save_train_rollouts: false
   save_val_rollouts: false
-  rollout_save_dir: null
+  rollout_save_dir: rollouts/${trainer.project_name}/${trainer.experiment_name}
   save_rollout_text_only: true
   
   # Whether to balance batch sizes across distributed workers
@@ -146,10 +156,10 @@ trainer:
   log_val_generations: 0
 
   # Directory for logging rollout data; no dump if null
-  rollout_data_dir: null
+  rollout_data_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name}/train_rollouts
 
   # Directory for logging validation data; no dump if null
-  validation_data_dir: null
+  validation_data_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name}/val_rollouts
 
   # Number of nodes used in the training
   nnodes: 1

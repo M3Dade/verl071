@@ -269,6 +269,65 @@ class vLLMColocateWorkerExtension:
             self.device_uuid = get_device_uuid(self.device.index)
         return f"ipc:///tmp/rl-colocate-zmq-{self.device_uuid}.sock"
 
+    def load_weights_from_hf(self, hf_path: str):
+        """Reload model weights from a HuggingFace checkpoint directory on shared storage.
+
+        Used for RLSD teacher periodic sync (every N steps). Only rank-0 of each
+        tensor-parallel group needs to load; vLLM's load_weights broadcasts internally.
+        Weights are loaded to CPU first to avoid temporary GPU OOM from a double-copy.
+        """
+        import glob
+
+        from safetensors.torch import load_file
+
+        weight_files = sorted(glob.glob(f"{hf_path}/*.safetensors"))
+        if not weight_files:
+            raise FileNotFoundError(f"No safetensors found in {hf_path}")
+
+        # Load to CPU first — avoids holding old GPU weights + new GPU weights simultaneously.
+        # vLLM's load_weights updates in-place on GPU, no extra GPU memory needed.
+        weights = []
+        for f in weight_files:
+            weights.extend(load_file(f, device="cpu").items())
+
+        patch_vllm_moe_model_weight_loader(self.model_runner.model)
+        self.model_runner.model.load_weights(iter(weights))
+
+        from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+        process_weights_after_loading(
+            self.model_runner.model,
+            self.model_runner.vllm_config.model_config,
+            self.device,
+        )
+
+    def ema_update_from_hf(self, hf_path: str, decay: float = 0.9):
+        """EMA update teacher weights from a HuggingFace checkpoint on shared storage.
+
+        teacher = decay * teacher + (1 - decay) * actor
+        Weights are loaded to CPU first to avoid temporary GPU OOM from a double-copy.
+        """
+        import glob
+
+        import torch
+        from safetensors.torch import load_file
+
+        weight_files = sorted(glob.glob(f"{hf_path}/*.safetensors"))
+        if not weight_files:
+            raise FileNotFoundError(f"No safetensors found in {hf_path}")
+
+        # Load to CPU first, then move one tensor at a time during EMA update.
+        new_weights = {}
+        for f in weight_files:
+            new_weights.update(load_file(f, device="cpu"))
+
+        with torch.no_grad():
+            for name, param in self.model_runner.model.named_parameters():
+                if name in new_weights:
+                    new_w = new_weights[name].to(param.device)
+                    param.mul_(decay).add_(new_w, alpha=1.0 - decay)
+                    del new_w
+
 
 class vLLMOmniColocateWorkerExtension(_OmniWorkerBase):
     """

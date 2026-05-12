@@ -88,6 +88,14 @@ class DistillationLossConfig(BaseConfig):
     rlsd_lambda_decay_steps: int = 50
     rlsd_eps_w: float = 0.2
     rlsd_teacher_sync_interval: int = 10
+    # EMA decay for teacher weight update. 0.0 = hard copy (original behaviour), >0 = EMA.
+    rlsd_teacher_ema_decay: float = 0.0
+
+    # VD-RLSD (Visual-Degraded RLSD) fields.
+    # Only used when algorithm.adv_estimator="vd_rlsd".
+    # Controls how the teacher's visual input is degraded: "white", "black", or "noimg".
+    # "noimg" removes vision tokens entirely; "white"/"black" replace image with solid colour.
+    vd_rlsd_degradation_mode: str = ""
 
     # Store distillation loss settings for computing the specified loss_mode
     # Not set by user, populated at runtime

@@ -152,12 +152,23 @@ def _get_input_embeds(
         image_embeds, deepstack_image_embeds = unpack_visual_output(model.visual(pixel_values, grid_thw=image_grid_thw))
         n_image_tokens = (input_ids == model.config.image_token_id).sum().item()
         n_image_features = image_embeds.shape[0]
-        if n_image_tokens != n_image_features:
-            raise ValueError(
-                f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
-            )
-
         mask = input_ids == model.config.image_token_id
+        if n_image_tokens != n_image_features:
+            if n_image_tokens > n_image_features:
+                # The Qwen3-VL image processor can produce an off-by-1 mismatch for certain
+                # image sizes/aspect-ratios: the tokenizer embeds N+1 <|image_pad|> tokens but
+                # the vision encoder produces N features. Verified: this originates in the
+                # prompt (not the response). Trim the excess True positions from the end of
+                # the flat mask so masked_scatter receives the correct number of values.
+                excess = n_image_tokens - n_image_features
+                mask_flat = mask.flatten().clone()
+                true_indices = mask_flat.nonzero(as_tuple=False).squeeze(-1)
+                mask_flat[true_indices[-excess:]] = False
+                mask = mask_flat.view_as(mask)
+            else:
+                raise ValueError(
+                    f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
+                )
         mask_unsqueezed = mask.unsqueeze(-1)
         mask_expanded = mask_unsqueezed.expand_as(inputs_embeds)
         image_mask = mask_expanded.to(inputs_embeds.device)

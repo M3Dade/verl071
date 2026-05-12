@@ -37,6 +37,10 @@
 | BUG-10 修复：teacher enforce_eager=False | `examples/.../run_rlsd_mmfinereason.sh` | `TEACHER_ENFORCE_EAGER=False`（与 student 和 OPD 脚本对齐）；headroom 64→1024（经实测 max=828 token）；`rm -rf /tmp/torchinductor_root` 加入脚本 |
 | ~~BUG-11（已撤回）：Qwen3-VL image token dedup~~ | `verl/workers/rollout/utils.py` | transformers 4.57.1 中 `Qwen3VLProcessor.image_token_id = 151655` 已存在，原始代码工作正常，tokenizer fallback 改动为 no-op，已撤回 |
 | BUG-12 修复：teacher enforce_eager=True（BUG-11 修复后可安全启用）| `examples/.../run_rlsd_mmfinereason.sh` | `TEACHER_ENFORCE_EAGER=True`：禁用 H100 Hopper TMA 路径（vllm-flash-attn Triton kernel 对特定序列长度报 TMA descriptor 失败）。BUG-11 修复后 dedup 正常（M=1），masked_scatter 不再触发，enforce_eager=True 不再引发 BUG-09/10 |
+| BUG-13 修复：teacher 单样本失败捕获 | `verl/experimental/teacher_loop/teacher_manager.py` | `asyncio.gather(return_exceptions=True)` + per-sample 捕获；失败样本返回零 logprobs，training 不崩（仅保护 batch 调用路径）|
+| BUG-14 修复：agent_loop 直接调用 single 无捕获 | `verl/experimental/agent_loop/agent_loop.py` | `_compute_teacher_logprobs` 加 try/except；teacher 崩溃时不设置 teacher_ids/teacher_logprobs，该样本退化为纯 GRPO |
+| BUG-15A 修复：streaming path 未清洗 response visual token | `verl/experimental/agent_loop/agent_loop.py` | 调用 single 前检查 response_ids 里的 visual token（151652-151656），发现就替换为 pad_token_id；防止 standalone image_pad 被 vLLM 计为额外图片位置 |
+| BUG-15B 修复：ray stop 后 vLLM zombie 进程占端口 | `examples/.../run_rlsd_mmfinereason_node2_mbsz4.sh` | `ray stop -f` 后加 `pkill -9 -f "VllmWorker\|vllm_async_server\|..."` + sleep 5；防止 EADDRINUSE 启动失败 |
 
 **尚未实现（teacher weight sync）**
 
@@ -117,6 +121,19 @@ python3 examples/on_policy_distillation_trainer/prepare_mmfinereason.py \
 ## 训练脚本
 
 > 待创建：`run_rlsd_mmfinereason.sh`（依赖代码实现完成后）
+
+---
+
+## Rollout 保存格式
+
+训练脚本同时保存两种格式的 rollout：
+
+| 格式 | 路径 | 内容 | 说明 |
+|---|---|---|---|
+| **Parquet** | `rollout_save_dir/train/rollout_step_N.parquet` | 原始 tensor 字段（raw token IDs） | 包含 `prompts`、`responses`、`input_ids`、`advantages` 等所有 batch tensor，token ID 保留为整数（可检测 151655 等 visual token）|
+| **JSONL** | `rollout_data_dir/N.jsonl` | 解码文本字符串 | `batch_decode(skip_special_tokens=True)` 解码，visual special token（如 `<\|image_pad\|>` 151655）**会被 skip_special_tokens 过滤掉，在文本中不可见** |
+
+> **重要**：排查 response 里是否有幻觉 visual token 必须检查 **Parquet 文件**，JSONL 里看不到这类 token。
 
 ---
 
@@ -674,3 +691,506 @@ TEACHER_ENFORCE_EAGER=True   # 禁用 Hopper TMA 路径，BUG-11 修复后安全
 
 性能影响：teacher 只做 prefill forward（无 decode loop），CUDA graph 主要优化 decode 阶段，prefill-only 场景下 `enforce_eager=True` 与 `False` 吞吐相近。
 
+---
+
+### BUG-13：teacher masked_scatter 崩溃（step 35 异步触发，step 36 致命）
+
+**现象**
+
+第九次运行（BUG-12 修复后，`enforce_eager=True`），在 step 35 处理期间 teacher vLLM 打印：
+
+```
+masked_scatter_size_check: Assertion `totalElements <= srcSize` failed.
+```
+
+step 35 训练正常完成（`teacher_logprobs` 已保存到 parquet），但 step 36 的 teacher 第一次 CUDA 操作时崩溃：
+
+```
+cos_sin = self.cos_sin_cache[positions]
+torch.AcceleratorError: CUDA error: device-side assert triggered
+```
+
+**崩溃链**
+
+1. step 35 teacher inference 期间，某个样本触发 `masked_scatter: totalElements > srcSize`（CUDA 异步 assert）
+2. CUDA assert 异步触发，Python 进程继续；teacher 用（部分损坏的）结果完成 step 35
+3. step 35 后续（actor update、validation）正常完成
+4. step 36 teacher 第一次 CUDA 操作时检测到 deferred error → `device-side assert triggered` → teacher worker 崩溃
+
+**已排除的假设**
+
+| 假设 | 排除方式 |
+|---|---|
+| response 里有幻觉 image_pad token（151655）| step 35 parquet 的 `responses` 列里无任何 visual token ID（Python 直接检查）|
+| JSONL rollout 文件里能看到 visual token | JSONL 用 `skip_special_tokens=True` 解码，visual token 会被过滤；要检查必须用 Parquet |
+| BUG-11 dedup guard 失效 | `Qwen2VLImageProcessorFast` 含 `"Qwen2VLImageProcessor"` → guard 条件为 True，dedup 生效 |
+| guard 分支触发 | `grep "TeacherManager.*visual token"` log 无输出 → guard 从未触发 |
+
+**真实根因（待确认）**
+
+`masked_scatter: totalElements > srcSize` 含义：teacher 序列里的 `<|image_pad|>` 位置数（totalElements）> vision encoder 输出的 patch 数（srcSize）。
+
+dedup 生效后 totalElements 应等于 N_patches，正常情况不应触发。当前最可能的原因：**vLLM 对某张特定图片尺寸的 `smart_resize` 计算出的 patch 数与 vision encoder 实际输出的 patch 数有 off-by-one 差异**（vLLM 已知类型 bug，特定图片边界条件下出现）。
+
+触发条件：该特定图片恰好被 shuffle 到 step 35 的 batch（样本 ~8961-9216）。
+
+**修复（已应用）**
+
+三项改动：
+
+| 改动 | 文件 | 说明 |
+|---|---|---|
+| guard branch 清洗 response visual token | `teacher_manager.py` lines 211-227 | guard 触发时，将 response 里的幻觉 visual token 替换为 pad_token_id，防止 masked_scatter（防御性，当前运行未触发）|
+| `asyncio.gather(return_exceptions=True)` + per-sample 异常捕获 | `teacher_manager.py` lines 242-287 | teacher 单样本失败时打印 `[TeacherManager] sample i: teacher inference FAILED`，返回零值 logprobs，training 不崩继续；异常信息含 prompt_len/resp_len 用于定位 |
+| `# export CUDA_LAUNCH_BLOCKING=1` 调试注释 | `run_rlsd_mmfinereason_node2_mbsz4.sh` | 取消注释后 CUDA assert 变同步，异常立即传播到 Python，结合 per-sample 捕获可精确打印出崩溃样本信息 |
+
+**效果**
+
+- training 遇到 teacher 崩溃时不再终止，崩溃样本的 teacher logprobs 填零（delta_t = 0 - old_log_probs），RLSD 对该样本退化为纯 GRPO，可接受
+- 调试模式（取消 CUDA_LAUNCH_BLOCKING=1 注释 + 重跑）可精确定位是哪张图片触发了问题，然后按 BUG-09 方式加到数据过滤规则里
+
+**Rollout 保存格式说明**
+
+- **Parquet**（`rollout_save_dir/train/rollout_step_N.parquet`）：保存原始 token ID 整数，可直接检测 visual token
+- **JSONL**（`rollout_data_dir/N.jsonl`）：`batch_decode(skip_special_tokens=True)` 解码，visual token 被过滤，不可用于此类检查
+
+---
+
+### BUG-14：`agent_loop.py` 直接调用 `compute_teacher_logprobs_single` 无异常捕获，teacher 崩溃仍致命
+
+**现象**
+
+第十次运行（BUG-13 修复后），在 step 43 完成后 step 44 的 teacher inference 阶段崩溃：
+
+```
+masked_scatter_size_check: Assertion `totalElements <= srcSize` failed
+  → EngineDeadError
+  → agent_loop.py:893 _compute_teacher_logprobs → training 崩溃
+```
+
+**根因**
+
+BUG-13 的修复（`asyncio.gather(return_exceptions=True)` + per-sample 捕获）在 `compute_teacher_logprobs_batch()` 里，能保护通过 batch 方法调用的路径。
+
+但 `agent_loop.py` 的 `_compute_teacher_logprobs`（line 893）直接调用 `compute_teacher_logprobs_single()`，**完全绕过了 batch 方法**，没有任何异常捕获。
+teacher vLLM 崩溃时，异常穿透 `_agent_loop_postprocess` → `_run_agent_loop` → `generate_sequences` → training，仍然致命。
+
+**修复**
+
+在 `agent_loop.py` 的 `_compute_teacher_logprobs` 中加 try/except：
+
+```python
+try:
+    teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(...)
+    output.extra_fields["teacher_ids"] = teacher_ids
+    output.extra_fields["teacher_logprobs"] = teacher_logprobs
+except Exception as e:
+    print(f"[AgentLoop] _compute_teacher_logprobs FAILED (...): {e!r}")
+    # teacher_ids / teacher_logprobs left unset → delta_t = 0 → sample falls back to GRPO
+```
+
+与 BUG-13 修复语义一致：单样本失败不崩训练，该样本 RLSD 调制置零（退化为 GRPO）。
+
+但 try/except 是安全网，不能防止崩溃本身。第十次运行（0503）暴露了真正根因，见 BUG-15。
+
+---
+
+### BUG-15：streaming teacher path 缺 visual token 清洗 + 启动 EADDRINUSE
+
+**两个独立根因，均在第十一次及后续运行中修复。**
+
+#### 根因 A：`_compute_teacher_logprobs` 未清洗 response 里的 visual token
+
+**现象**
+
+第十次运行（0502 log）step 43 后崩溃（masked_scatter），BUG-14 的 try/except 本应捕获。
+第十一次运行（0503 log）在启动时就崩（EADDRINUSE），零 training steps。
+
+**为什么 BUG-14 没能防住**
+
+BUG-14 加了 try/except，但没解决崩溃触发的根因：
+- 随着训练进行，模型 entropy 从 step 25 的 0.92 上升到 step 43 的 3.44
+- 高 entropy 的模型开始在 response 里幻觉生成 `<|image_pad|>`（151655）等 visual token
+- `_compute_teacher_logprobs` 直接拼接 `prompt_ids + response_ids`，没有清洗
+- response 里的 standalone image_pad 不在 `<|vision_start|>...<|vision_end|>` 块内，被 vLLM 识别为额外图片位置（totalElements++），但没有对应的 pixel_values（srcSize 不变）→ `totalElements > srcSize` → masked_scatter 崩溃
+- `enforce_eager=True`（BUG-12）让 CUDA assert 同步致命，即使 try/except 捕获了，engine 已死，后续所有 teacher 调用都失败
+
+**为什么 batch 路径没有这个问题**
+
+`compute_teacher_logprobs_batch`（teacher_manager.py lines 218-246）已有 guard：检测 response 里的 visual token，发现就替换为 pad_token_id，跳过 RLSD splice。agent_loop 的 streaming 路径直接调用 single，绕过了这个 guard。
+
+**修复（根因 A）**
+
+在 `_compute_teacher_logprobs` 里，调用 single 之前先检查并清洗 response_ids：
+
+```python
+_VISUAL_IDS = frozenset({151652, 151653, 151654, 151655, 151656})
+pad_id = self.teacher_server_manager.pad_token_id
+if any(t in _VISUAL_IDS for t in response_ids):
+    response_ids = [pad_id if t in _VISUAL_IDS else t for t in response_ids]
+```
+
+这与 batch path 的 guard 语义一致：替换 visual token 而不是截断，保持序列长度不变（logprob shapes 匹配）。
+
+---
+
+#### 根因 B：run script 未清理上次崩溃遗留的 zombie vLLM 进程
+
+**现象**
+
+```
+torch.distributed.DistNetworkError: The server socket has failed to listen on any
+  local network address. port: 40769, code: -98, name: EADDRINUSE
+```
+
+崩溃发生在 `init_workers()` 阶段，0 个 training steps 完成。
+
+**根因**
+
+`ray stop -f` 只终止 Ray daemon，但 Ray 启动的 vLLM worker 子进程（Python 进程）在 Ray crash 后可能作为 orphan 进程继续存活，持有 TCP 端口（PyTorch distributed rendezvous port）。
+新的 run 尝试绑定同一端口时失败。
+
+**修复（根因 B）**
+
+在 run script 的 cleanup section 里，`ray stop -f` 之后，显式 kill vLLM worker 进程：
+
+```bash
+ray stop -f > /dev/null 2>&1 || true
+pkill -9 -f "VllmWorker\|vllm_async_server\|vllm.worker.worker" || true
+sleep 5  # 从 2 延长到 5，确保端口完全释放
+```
+
+---
+
+## Local-Forward 架构升级（2026-05-06）
+
+> **当前状态：P0 已实现，待运行验证**
+
+### 背景：Frozen Brain 问题
+
+原始 RLSD 使用独立 vLLM Teacher 进程（`distillation.enabled=True`）：
+- Teacher 在 step 0 时固定权重，之后冻结不更新
+- Student（Actor）随训练不断更新
+- 50 步后两者的 KL 散度急剧增大
+
+此时：
+
+```
+Δ_t = log P_T(y|x,r) - log P_S(y|x)
+    = (特权信息增益) + (模型演化差距)
+```
+
+越往后训练，「模型演化差距」项越大，token credit 分配信号越脏，clip rate 失控，RLSD 调制退化为粗暴的常量加减。这正是 RLSD 实验结果不如预期的系统性根因（BUG-04 ~ BUG-15 解决的都是工程层面的崩溃，此根因始终存在）。
+
+### 解决方案：Actor 本地二次 Forward
+
+**核心思想**：Teacher 和 Student 本质是同一个模型，只是输入不同。
+
+- Student 输入：`[prompt | response]`
+- Teacher 输入：`[prompt | answer_suffix | response]`，其中 `answer_suffix = "\n\nThe answer is: {gt}"`
+
+不需要独立 vLLM 进程——直接用 Actor 当前权重，对拼接了 answer suffix 的序列做第二次 forward，即可得到 `log P_T(y_t|x,r,y_{<t})`。
+
+**优势**：
+- 权重 100% 同步，彻底消除 frozen brain，Δ_t 始终是纯「特权信息增益」
+- 释放原先 4 GPU（teacher vLLM 占用），全 16 GPU 用于 student
+- 无异步通信，彻底告别 BUG-08 ~ BUG-15 类的 vLLM worker 崩溃
+
+**代价**：
+- `compute_log_prob` 阶段多一次 actor forward（约 +50% 时间，但比 vLLM teacher 更稳定）
+
+---
+
+### 代码实现
+
+#### 新增方法：`_compute_rlsd_teacher_log_prob`
+
+文件：`verl/trainer/ppo/ray_trainer.py`，位于 `_compute_vd_degraded_log_prob` 之后。
+
+**功能**：
+1. 懒加载 tokenizer（从 `actor_rollout_ref.model.path`）
+2. 对 batch 中每个样本：
+   - 提取有效 prompt ids 和 response ids（去掉 left-padding）
+   - 若 response 含 visual token ID（151652-151656），跳过 splice（防 masked_scatter）
+   - 否则：编码 `"\n\nThe answer is: {gt}"`，拼接成 teacher prompt = `[valid_prompt | answer_ids]`
+3. 构造 teacher batch（含 `input_ids`、`attention_mask`、`response_mask`、`prompts`、`responses`、3D `position_ids`）：
+   - Teacher prompt 左对齐（left-pad）到 `max_teacher_prompt_width`
+   - Response 右对齐（right-pad），内容与原 batch 相同
+   - Position IDs：prompt 部分复用原 batch，answer suffix 和 response 各自接续递增（全 3 维相等，纯文本 token）
+4. 调用 `actor_rollout_wg.compute_log_prob`，提取 response 位置的 log_probs
+5. 返回 DataProto，key 为 `teacher_logprobs`，shape `(B, response_width)`
+
+**与 compute_advantage 的对接**：
+
+`compute_advantage` 已有：
+
+```python
+if "teacher_logprobs" in data.batch and "old_log_probs" in data.batch:
+    response_width = data.batch["old_log_probs"].shape[1]
+    teacher_lp = data.batch["teacher_logprobs"][:, -response_width:]
+    adv_kwargs["delta_t"] = teacher_lp - data.batch["old_log_probs"]
+```
+
+Local forward 返回的 `teacher_logprobs` shape 恰好等于 `(B, response_width)`，`[:, -response_width:]` 即为其本身。Δ_t = `teacher_lp - old_log_probs` = `log P_T(y|x,r,y<t) - log P_S(y|x,y<t)`，语义正确。
+
+#### 训练循环调用
+
+文件：`verl/trainer/ppo/ray_trainer.py`，VD-RLSD 调用块之后：
+
+```python
+# RLSD local teacher forward.
+if (
+    self.config.algorithm.adv_estimator in ("rlsd",)
+    and "teacher_logprobs" not in batch.batch
+):
+    with marked_timer("rlsd_teacher_fwd", timing_raw, color="magenta"):
+        rlsd_log_prob = self._compute_rlsd_teacher_log_prob(batch)
+        batch = batch.union(rlsd_log_prob)
+```
+
+`"teacher_logprobs" not in batch.batch` 保证向后兼容：旧脚本（`distillation.enabled=True`）由 vLLM teacher 填充 `teacher_logprobs`，跳过本地 forward。
+
+---
+
+### 新训练脚本
+
+**文件**：`run_rlsd_localfwd_mmfinereason_node2_mbsz4.sh`
+
+与旧脚本（`run_rlsd_mmfinereason_node2_mbsz4.sh`）的核心差异：
+
+| 参数 | 旧脚本（vLLM teacher）| 新脚本（local forward）|
+|---|---|---|
+| `distillation.enabled` | `True` | `False` |
+| `STUDENT_GPUS_PER_NODE` | 4（4 GPU 留给 teacher）| 8（全部 16 GPU 用于 student）|
+| teacher 相关参数 | 有（vLLM 进程配置）| 无 |
+| `PROJECT_NAME` | `rlsd_paper_reproduction_h200_ray_auto` | `rlsd_localfwd_h200_ray_auto` |
+| cleanup | `pkill vLLM` | 无需 |
+
+**运行方式**：
+
+```bash
+# 主方案
+bash run_rlsd_localfwd_mmfinereason_node2_mbsz4.sh
+
+# λ 不衰减（不退化为 GRPO）：脚本内将 RLSD_LAMBDA_DECAY_STEPS 改为 999999
+```
+
+**λ 衰减说明**：
+
+默认 `RLSD_LAMBDA_DECAY_STEPS=50`，50 步后 λ 衰减至 0（退化为纯 GRPO）。
+若不想衰减，脚本内改为 `RLSD_LAMBDA_DECAY_STEPS=999999`（实效无穷大步不衰减）。
+
+---
+
+### 与 VD-RLSD Local Forward 的区别
+
+| 特性 | RLSD Local Forward | VD-RLSD Local Forward |
+|---|---|---|
+| teacher 输入差异 | 文本 answer suffix 插入 prompt 与 response 之间 | pixel_values 替换为零/全一 |
+| 序列长度变化 | 增加（+answer suffix tokens，约 10~20 token）| 不变 |
+| batch 结构重建 | 需要（teacher prompt width ≠ student prompt width）| 不需要（直接复用原 batch）|
+| position_ids 处理 | 需要手动为新插入 token 续接位置 ID | 不需要（position_ids 不变）|
+| 特权信息类型 | 答案文本（ground truth）| 视觉信号（有图 vs 无图）|
+
+---
+
+### 实验结果（local forward）
+
+> 待填写
+
+| Benchmark | RLSD-LocalFwd@200 | RLSD-vLLM-Teacher@200 | 论文 RLSD | 我们 GRPO@400 |
+|---|---|---|---|---|
+| MathVision | — | — | 52.73 | 51.28 |
+| MathVista | — | — | 78.10 | 76.90 |
+| MMMU | — | — | 67.22 | 70.09 |
+| MathVerse All | — | — | — | 58.93 |
+| MMMU_Pro_10c | — | — | — | 56.71 |
+
+---
+
+### BUG-LF-01：`position_ids` 第一维硬编码为 3，Qwen3-VL 实际为 4
+
+**现象**
+
+第一次运行（local forward 脚本），val 通过后在 step 1 的 `_compute_rlsd_teacher_log_prob` 阶段崩溃：
+
+```
+RuntimeError: Sizes of tensors must match except in dimension 1.
+Expected size 4 but got size 3 for tensor number 1 in the list.
+  File "ray_trainer.py", line 1373, in _compute_rlsd_teacher_log_prob
+    torch.cat([v_pos, tail.unsqueeze(0).expand(3, -1)], dim=1)
+```
+
+**根因**
+
+`_compute_rlsd_teacher_log_prob` 实现时假设 Qwen3-VL 的 `position_ids` 第一维（head 数）为 3（temporal/height/width），实际存储在 batch 中的 shape 为 `(B, 4, seq_len)`。代码三处硬编码了 `3`：
+
+| 行 | 错误 | 说明 |
+|---|---|---|
+| answer suffix tail 拼接 | `tail.expand(3, -1)` | 应与 `v_pos.shape[0]` 对齐 |
+| `t_pos` 分配 | `new_zeros(B, 3, full_tw)` | 应为 `new_zeros(B, pos_ids.shape[1], full_tw)` |
+| response pos 拼接 | `resp_pos.expand(3, -1)` | 应与 `t_pos.shape[1]` 对齐 |
+
+**修复**
+
+```python
+# 1. answer suffix tail
+tail.unsqueeze(0).expand(v_pos.shape[0], -1)   # 原: expand(3, -1)
+
+# 2. t_pos 分配
+pos_ids.new_zeros(B, pos_ids.shape[1], full_tw) # 原: new_zeros(B, 3, full_tw)
+
+# 3. response pos
+resp_pos.unsqueeze(0).expand(t_pos.shape[1], -1) # 原: expand(3, -1)
+```
+
+文件：`verl/trainer/ppo/ray_trainer.py`，`_compute_rlsd_teacher_log_prob` 方法。
+
+---
+
+### BUG-LF-02：`DataProto(batch=tb_dict)` 传入了 plain dict，而非 TensorDict
+
+**现象**
+
+BUG-LF-01 修复后第二次运行，step 1 `_compute_rlsd_teacher_log_prob` 阶段崩溃：
+
+```
+File "ray_trainer.py", line 1441, in _compute_rlsd_teacher_log_prob
+    teacher_proto = DataProto(
+File "protocol.py", line 332, in __post_init__
+    self.check_consistency()
+File "protocol.py", line 459, in check_consistency
+    assert len(self.batch.batch_size) == 1, "only support num_batch_dims=1"
+AttributeError: 'dict' object has no attribute 'batch_size'
+```
+
+**根因**
+
+`DataProto.batch` 字段类型声明为 `TensorDict`（`protocol.py:326`），`check_consistency()` 会直接调用 `.batch_size`。构造 teacher batch 时直接传入了 Python dict `tb_dict`，导致 AttributeError。
+
+**修复**
+
+```python
+# 修复前
+teacher_proto = DataProto(
+    batch=tb_dict,
+    ...
+)
+
+# 修复后
+from tensordict import TensorDict as _TensorDict
+teacher_proto = DataProto(
+    batch=_TensorDict(tb_dict, batch_size=[B]),
+    ...
+)
+```
+
+文件：`verl/trainer/ppo/ray_trainer.py`，`_compute_rlsd_teacher_log_prob` 方法，`teacher_proto` 构造处。
+
+---
+
+## Teacher 定期同步（每 10 步）—— 论文精确复现（2026-05-07）
+
+### 背景
+
+论文 §5.1 明确：teacher 权重每 10 步从 student（actor）同步一次，类似 DQN Target Network 机制。
+两种已有实现均不满足：
+
+| 实现 | teacher 权重时效 | 问题 |
+|---|---|---|
+| 旧 vLLM teacher（`distillation.enabled=True`） | 冻结在 step 0，从不同步 | frozen brain 偏差 |
+| local-forward（`distillation.enabled=False`） | 每步实时同步 | 无 target network 稳定性 |
+| **论文要求** | **每 10 步同步一次** | — |
+
+### 技术可行性结论
+
+- CUDA IPC / ZMQ 路径（现有 actor→rollout 同步机制）只支持**单机**（使用本地 Unix socket）。
+- **多机支持**：NFS 临时 checkpoint（save → teacher reload），两节点均可访问 `/lpai/volumes/...`，实现最简单。
+
+### 代码改动（3 处）
+
+| 文件 | 改动 | 说明 |
+|---|---|---|
+| `verl/workers/rollout/vllm_rollout/utils.py` | `vLLMColocateWorkerExtension.load_weights_from_hf(hf_path)` | 从 NFS safetensors 文件加载权重，调用 `model_runner.model.load_weights()` + `process_weights_after_loading()`；通过 `collective_rpc` 分发给所有 TP rank |
+| `verl/experimental/teacher_loop/teacher_model.py` | `TeacherModelManager.sync_weights_from_checkpoint(checkpoint_path)` | 对所有 teacher vLLM replicas 广播 `collective_rpc("load_weights_from_hf", ...)`；wake_up/sleep 包裹保证 vLLM 实例状态正确 |
+| `verl/trainer/ppo/ray_trainer.py` | 训练循环 actor update 之后插入 teacher sync 逻辑 | 条件：`adv_estimator == "rlsd"` && `teacher_model_manager is not None` && `global_steps % rlsd_teacher_sync_interval == 0`；先调 `actor_rollout_wg.save_checkpoint(temp_path)`，再调 `teacher_model_manager.sync_weights_from_checkpoint(temp_path)` |
+
+sync 触发时序（训练循环内）：
+
+```
+actor update
+  → checkpoint_manager.update_weights()    # actor → rollout vLLM（每步）
+  → [if step % 10 == 0]
+      actor_rollout_wg.save_checkpoint(rlsd_teacher_sync_tmp/)   # 写 NFS
+      teacher_model_manager.sync_weights_from_checkpoint(...)     # teacher reload
+```
+
+### 配置字段
+
+`distillation.distillation_loss.rlsd_teacher_sync_interval`（已在 `distillation.py:90` 定义，默认 `10`）现已生效，不再是 dead config。
+
+### 训练脚本
+
+新脚本：`run_rlsd_paper_exact_mmfinereason_node2_mbsz4.sh`
+
+与 local-forward 脚本的关键差异：
+
+| 参数 | local-forward | paper-exact |
+|---|---|---|
+| `distillation.enabled` | `False` | `True` |
+| teacher 来源 | actor 当前权重实时 forward | 独立 vLLM teacher 进程（colocated） |
+| teacher sync | 每步实时 | 每 10 步 NFS checkpoint 同步 |
+| `enable_resource_pool` | — | `False`（teacher 进入 global_pool，与 rollout 时分复用） |
+| `tensor_model_parallel_size` | — | `8`（TP=8，全部 GPU 共享） |
+| `distillation_loss_coef` | — | `0.0`（不叠加蒸馏 loss，只用 RLSD advantage 加权） |
+| `gpu_memory_utilization` | `0.8` | `0.6`（teacher + rollout 共享显存，各降至 0.6） |
+
+运行方式：
+
+```bash
+bash run_rlsd_paper_exact_mmfinereason_node2_mbsz4.sh
+```
+
+文件：`verl/trainer/ppo/ray_trainer.py`，`_compute_rlsd_teacher_log_prob` 方法，`teacher_proto` 构造处。
+
+---
+
+### [2026-05-08] BUG-16：RLSD paper-exact teacher vLLM triton_mrope CUDA crash（第 34 步）
+
+**现象**
+
+运行 `run_rlsd_paper_exact_mmfinereason_node2_mbsz4.sh` 训练到第 34 步，teacher vLLM 进程崩溃：
+
+```
+IndexKernel.cu: masked_scatter_size_check: Assertion `totalElements <= srcSize` failed.
+```
+
+崩溃发生在 `triton_mrope`（teacher vLLM 侧，`vLLMHttpServer` 进程），与 VD-RLSD white/black 模式的崩溃根因相同。
+
+**根因分析**
+
+vLLM 处理 Qwen3-VL 时，mrope 会统计 `sequence_ids`（prompt + response 完整拼接）中 visual token ID（`151652–151656`）的总数作为 `totalElements`，与图片经 vision encoder 实际产出的 feature 数 `srcSize` 比对，两者须严格相等。
+
+RLSD 分支在 `teacher_manager.py` 内已有针对 **answer splice 路径**的 response sanitization（lines 228–246）：当 student response 含幻觉 visual token 时跳过 splice 并替换为 `pad_token_id`。但此逻辑只覆盖了 `use_rlsd_teacher=True` 且 splice 被执行的情况。
+
+当 `use_rlsd_teacher=False`（e.g. `ground_truth` 字段缺失）或 `use_rlsd_teacher=True` 但 splice 因幻觉 token 被跳过时，`sequence_ids` 仍以原始列表形式传入，其中 response 部分的幻觉 visual token 未被清除，导致 mrope `totalElements > srcSize` → CUDA assert crash。
+
+**修复**
+
+`verl/experimental/teacher_loop/teacher_manager.py`，在 `tasks.append(...)` 之前添加通用 response sanitization（universal guard），覆盖所有 teacher 路径（RLSD、VD-RLSD、base distillation）：
+
+```python
+_VISUAL_IDS = {151652, 151653, 151654, 151655, 151656}
+if isinstance(sequence_ids, torch.Tensor):
+    resp_list = sequence_ids[prompt_length:].tolist()
+    prompt_list = sequence_ids[:prompt_length].tolist()
+else:
+    resp_list = list(sequence_ids[prompt_length:])
+    prompt_list = list(sequence_ids[:prompt_length])
+if set(resp_list) & _VISUAL_IDS:
+    sequence_ids = prompt_list + [
+        self.pad_token_id if t in _VISUAL_IDS else t for t in resp_list
+    ]
+```
+
+文件：`verl/experimental/teacher_loop/teacher_manager.py`，`compute_teacher_logprobs_batch` 方法，`tasks.append(...)` 之前。

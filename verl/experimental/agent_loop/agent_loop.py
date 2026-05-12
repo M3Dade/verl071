@@ -890,12 +890,30 @@ class AgentLoopWorker:
     async def _compute_teacher_logprobs(self, output: AgentLoopOutput, prompt_ids, response_ids, validate):
         """Compute teacher logprobs for single sample."""
         if self.stream_teacher_with_rollout and not validate:
-            teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
-                sequence_ids=prompt_ids + response_ids,
-                multi_modal_data=output.multi_modal_data,
-            )
-            output.extra_fields["teacher_ids"] = teacher_ids
-            output.extra_fields["teacher_logprobs"] = teacher_logprobs
+            # Sanitize visual special token IDs from response before building the teacher sequence.
+            # The student model may hallucinate <|image_pad|> (151655) or other visual tokens
+            # (151652-151656) as entropy rises during training.  Standalone visual tokens outside a
+            # proper <|vision_start|>...<|vision_end|> block cause vLLM's masked_scatter to fail:
+            # each such token is counted as an image position (totalElements) but the vision encoder
+            # produces no extra patches for it → totalElements > srcSize → CUDA assert.
+            # Replacing them with pad_token_id preserves sequence length so logprob shapes match.
+            _VISUAL_IDS = frozenset({151652, 151653, 151654, 151655, 151656})
+            pad_id = self.teacher_server_manager.pad_token_id
+            if any(t in _VISUAL_IDS for t in response_ids):
+                response_ids = [pad_id if t in _VISUAL_IDS else t for t in response_ids]
+            try:
+                teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+                    sequence_ids=prompt_ids + response_ids,
+                    multi_modal_data=output.multi_modal_data,
+                )
+                output.extra_fields["teacher_ids"] = teacher_ids
+                output.extra_fields["teacher_logprobs"] = teacher_logprobs
+            except Exception as e:
+                print(
+                    f"[AgentLoop] _compute_teacher_logprobs FAILED "
+                    f"(prompt_len={len(prompt_ids)}, resp_len={len(response_ids)}): {e!r}"
+                )
+                # teacher_ids / teacher_logprobs left unset → delta_t = 0 → sample falls back to GRPO
 
     def _postprocess(
         self,
